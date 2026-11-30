@@ -44,7 +44,7 @@ jobs:
       - name: "Prepare Dependency-Check directories"
         run: |
           mkdir -p .cache/dependency-check security-results/dependency-check
-          chmod 777 .cache/dependency-check security-results/dependency-check
+          chmod -R a+rwX .cache/dependency-check security-results/dependency-check
 
       - name: "Check NVD configuration"
         id: sca-config
