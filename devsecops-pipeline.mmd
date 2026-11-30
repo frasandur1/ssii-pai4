@@ -16,7 +16,7 @@ flowchart LR
 
         subgraph SCA["SCA"]
             direction TB
-            ODC["OWASP Dependency-Check<br/>root and frontend package.json"]
+            ODC["OWASP Dependency-Check<br/>generated root and frontend package-lock.json"]
             ODC_REPORT["dependency-check-report.xml"]
             ODC_GATE["WARNING gate<br/>1+ High or Critical finding<br/>Annotate PR; pipeline continues"]
 

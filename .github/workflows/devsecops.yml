@@ -22,9 +22,12 @@ jobs:
     name: "SCA • Dependency-Check scan and report"
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      NODE_DEFAULT_VERSION: 24
+      NPM_VERSION: 11.19.1
     outputs:
       scan-executed: ${{ steps.sca-config.outputs.nvd-configured }}
-      gate-status: ${{ steps.dependency-check.outputs.gate-status }}
+      high-count: ${{ steps.summarize-report.outputs.high-count }}
       report-available: ${{ steps.validate-report.outputs.report-available }}
     steps:
       - name: "Check out pull-request merge commit"
@@ -55,6 +58,28 @@ jobs:
             echo "::warning title=SCA configuration::NVD_API_KEY is not configured; Dependency-Check is skipped until the secret is added."
           fi
 
+      - name: "Use Node.js for lockfile generation"
+        if: steps.sca-config.outputs.nvd-configured == 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ env.NODE_DEFAULT_VERSION }}
+
+      - name: "Generate dependency lockfiles for SCA"
+        if: steps.sca-config.outputs.nvd-configured == 'true'
+        run: |
+          npm install --global npm@${NPM_VERSION}
+          npm install --package-lock=true --package-lock-only --ignore-scripts --no-audit --no-fund --legacy-peer-deps
+          npm --prefix frontend install --package-lock=true --package-lock-only --ignore-scripts --no-audit --no-fund --legacy-peer-deps
+
+          test -s package-lock.json || {
+            echo "The root package-lock.json was not generated." >&2
+            exit 2
+          }
+          test -s frontend/package-lock.json || {
+            echo "The frontend package-lock.json was not generated." >&2
+            exit 2
+          }
+
       - name: "Run OWASP Dependency-Check"
         if: steps.sca-config.outputs.nvd-configured == 'true'
         id: dependency-check
@@ -68,18 +93,20 @@ jobs:
             --volume "$PWD/security-results/dependency-check:/report" \
             "$DEPENDENCY_CHECK_IMAGE" \
             --project "OWASP Juice Shop" \
-            --scan /src/package.json \
-            --scan /src/frontend/package.json \
+            --scan /src/package-lock.json \
+            --scan /src/frontend/package-lock.json \
             --format XML \
             --format HTML \
             --out /report \
             --prettyPrint \
-            --nodePackageSkipDevDependencies \
-            --failOnCVSS 7 \
             --nvdApiKey "$NVD_API_KEY"
           scan_status=$?
           set -e
-          echo "gate-status=$scan_status" >> "$GITHUB_OUTPUT"
+
+          if [[ "$scan_status" != "0" ]]; then
+            echo "Dependency-Check failed with exit code $scan_status." >&2
+            exit "$scan_status"
+          fi
 
       - name: "Validate Dependency-Check reports"
         if: steps.sca-config.outputs.nvd-configured == 'true'
@@ -94,6 +121,42 @@ jobs:
             exit 2
           }
           echo "report-available=true" >> "$GITHUB_OUTPUT"
+
+      - name: "Summarize Dependency-Check findings"
+        if: steps.sca-config.outputs.nvd-configured == 'true'
+        id: summarize-report
+        run: |
+          high_count=$(python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          report = ET.parse("security-results/dependency-check/dependency-check-report.xml")
+
+          def local_name(tag):
+              return tag.rsplit("}", 1)[-1]
+
+          high_count = 0
+          for vulnerability in report.getroot().iter():
+              if local_name(vulnerability.tag) != "vulnerability":
+                  continue
+
+              scores = []
+              for element in vulnerability.iter():
+                  if local_name(element.tag) not in {"baseScore", "score"} or not element.text:
+                      continue
+                  try:
+                      scores.append(float(element.text))
+                  except ValueError:
+                      pass
+
+              if scores and max(scores) >= 7.0:
+                  high_count += 1
+
+          print(high_count)
+          PY
+          )
+
+          echo "Dependency-Check High or Critical findings: $high_count"
+          echo "high-count=$high_count" >> "$GITHUB_OUTPUT"
 
       - name: "Publish Dependency-Check reports"
         if: always()
@@ -112,15 +175,15 @@ jobs:
       - name: "Evaluate SCA warning gate"
         env:
           SCAN_EXECUTED: ${{ needs.sca-scan.outputs.scan-executed }}
-          GATE_STATUS: ${{ needs.sca-scan.outputs.gate-status }}
+          HIGH_COUNT: ${{ needs.sca-scan.outputs.high-count }}
         run: |
           if [[ "$SCAN_EXECUTED" != "true" ]]; then
             echo "### SCA warning gate" >> "$GITHUB_STEP_SUMMARY"
             echo "Dependency-Check was skipped because NVD_API_KEY is not configured." >> "$GITHUB_STEP_SUMMARY"
-          elif [[ -n "$GATE_STATUS" && "$GATE_STATUS" != "0" ]]; then
-            echo "::warning title=SCA quality gate::Dependency-Check found at least one vulnerability with CVSS 7.0 or higher. The pipeline continues in warning mode."
+          elif [[ "$HIGH_COUNT" -gt 0 ]]; then
+            echo "::warning title=SCA quality gate::Dependency-Check found $HIGH_COUNT vulnerability or vulnerabilities with CVSS 7.0 or higher. The pipeline continues in warning mode."
             echo "### SCA warning gate" >> "$GITHUB_STEP_SUMMARY"
-            echo "Dependency-Check found at least one High or Critical vulnerability (CVSS >= 7.0)." >> "$GITHUB_STEP_SUMMARY"
+            echo "Dependency-Check found **$HIGH_COUNT** High or Critical vulnerability(s) (CVSS >= 7.0)." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "### SCA warning gate" >> "$GITHUB_STEP_SUMMARY"
             echo "Dependency-Check found no vulnerability at or above CVSS 7.0." >> "$GITHUB_STEP_SUMMARY"
